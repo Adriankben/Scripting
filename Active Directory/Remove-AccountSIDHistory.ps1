@@ -2,15 +2,18 @@
 #Requires -Modules ActiveDirectory
 <#
 .SYNOPSIS
-    Removes sIDHistory from the Active Directory accounts you specify.
+    Removes sIDHistory from the Active Directory accounts you specify, after
+    checking whether the old SIDs are still in use.
 
 .DESCRIPTION
     Only the accounts you enter are touched. If -Identity is not supplied, the
     script prompts for username(s). For each account the script:
       1. Reads its sIDHistory and labels each value by risk.
-      2. Writes a pre-change backup CSV (the run aborts if this fails).
-      3. Removes the values, re-reads the account from the same domain controller
-         to verify, and writes a results CSV.
+      2. Optionally checks whether migration-leftover SIDs (Medium/Low) are still
+         in use (see "Minimizing risk before removal" below).
+      3. Writes a pre-change backup CSV (the run aborts if this fails).
+      4. Removes the values that are safe to remove, re-reads the account from the
+         same domain controller to verify, and writes a results CSV.
     Supports -WhatIf and -Confirm (ConfirmImpact = High).
 
     Written for locked-down corporate endpoints: Windows PowerShell 5.1,
@@ -18,26 +21,69 @@
     (keeps it compatible with Constrained Language Mode under AppLocker/WDAC).
     If your execution policy is AllSigned, sign the script before use.
 
-    Risk labels (informational):
+    Risk labels:
       Critical  SID from the account's own domain, a privileged RID (500, 512, 519...)
                 or a privileged BUILTIN group. Possible SID-History injection
-                (MITRE ATT&CK T1134.005): keep the backup CSV as evidence.
+                (MITRE ATT&CK T1134.005). Removed regardless of usage checks;
+                keep the backup CSV as evidence.
       High      Well-known/BUILTIN SID or a value that is not a valid SID.
+                Not produced by migration; removed regardless of usage checks.
       Medium    SID from another domain in this forest or a trusted domain.
       Low       SID from a domain that no longer exists or is not trusted.
 
-    WARNING: Removal cannot be undone with normal tools. Make sure resources are
-    ACL'd to the accounts' current SIDs before removing Medium/Low values.
+    Minimizing risk before removal (Medium/Low values):
+      * Check for active usage.
+          -AclScanPath   Scans folder security descriptors (SDDL) on file servers
+                         for the old SIDs. SDDL is read directly because normal
+                         ACL views translate a sIDHistory SID to the current
+                         account name and hide it.
+          -UsageServer   Searches Security event 4627 (Group membership
+                         information) on the servers you list for logon tokens
+                         that still carry the old SIDs. Requires the "Audit Group
+                         Membership" subcategory to be enabled on those servers.
+                         Events 4624 and 4663 are not used: they record the
+                         account's current SID only, never sIDHistory values.
+        Any Medium/Low SID found in use is NOT removed unless -Force is used.
+      * Re-ACL legacy resources. Use the AclReferences CSV this script writes as
+        the work list for your permission translation tool (for example ADMT
+        Security Translation or SetACL) to replace the old SIDs with the accounts'
+        current SIDs on file shares, Exchange and servers, then re-run this script.
+      Share-level permissions, Exchange, SQL and application-level ACLs are not
+      scanned; check those separately.
+
+    WARNING: Removal cannot be undone with normal tools. Re-adding values needs
+    migration tooling (DsAddSidHistory) or an authoritative restore.
 
 .PARAMETER Identity
     One or more accounts, by sAMAccountName (computers end in $) or objectGUID.
     Accepts pipeline input. If omitted, the script prompts for username(s).
 
+.PARAMETER AclScanPath
+    Folder paths (local or UNC, e.g. \\fs01\Finance) to scan for old SIDs.
+
+.PARAMETER AclScanDepth
+    Folder levels below each AclScanPath to scan (0-10). Default 2.
+
+.PARAMETER AclScanMaxItems
+    Maximum folders scanned per path. Default 5000.
+
+.PARAMETER UsageServer
+    Servers whose Security log is searched for event 4627 carrying the old SIDs.
+
+.PARAMETER UsageDays
+    How many days back to search the Security log (1-90). Default 30.
+
+.PARAMETER UsageMaxEvents
+    Maximum 4627 events read per server. Default 20000.
+
+.PARAMETER Force
+    Remove Medium/Low values even when the usage checks find them in use.
+
 .PARAMETER Server
     Domain controller to use. Defaults to the PDC emulator.
 
 .PARAMETER Credential
-    Optional alternate credential.
+    Optional alternate credential (used for AD and remote event log queries).
 
 .PARAMETER OutputDirectory
     Existing folder for the CSV files. Defaults to the current folder.
@@ -47,17 +93,21 @@
     Prompts for username(s), then removes their sIDHistory (with confirmation).
 
 .EXAMPLE
-    .\Remove-AccountSIDHistory.ps1 -Identity jsmith, svc-backup -WhatIf
-    Preview what would be removed from two accounts.
+    .\Remove-AccountSIDHistory.ps1 -Identity jsmith -AclScanPath \\fs01\Finance, \\fs02\Eng -UsageServer fs01, fs02 -WhatIf
+    Check whether jsmith's old SIDs are still referenced or used, without changing anything.
 
 .EXAMPLE
-    Get-Content .\accounts.txt | .\Remove-AccountSIDHistory.ps1 -Confirm:$false
-    Remove sIDHistory from every account listed in a text file, one per line.
+    Get-Content .\accounts.txt | .\Remove-AccountSIDHistory.ps1 -AclScanPath \\fs01\Shares -UsageServer fs01 -Confirm:$false
+    Process every account in a text file; values still in use are skipped.
 
 .NOTES
     Requires the RSAT Active Directory module and write access to the sIDHistory
-    attribute on the target accounts.
-    Exit codes: 0 = success, 1 = fatal error, account not found, or removal failed.
+    attribute on the target accounts. -AclScanPath needs read-permissions access to
+    the folders; -UsageServer needs Event Log Readers (or equivalent) on each server
+    and the Remote Event Log Management firewall rules enabled.
+    Exit codes: 0 = success
+                1 = fatal error, account not found, or a removal failed
+                2 = completed, but one or more values were kept because they are in use
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
@@ -66,6 +116,32 @@ param(
     [ValidateNotNullOrEmpty()]
     [ValidatePattern('^[^"/\\\[\]:;|=,+*?<>@\x00-\x1F]{1,256}$')]
     [string[]]$Identity,
+
+    [ValidateCount(1, 50)]
+    [ValidateScript({
+        if ($_ -match '[\x00-\x1F]') { throw 'AclScanPath contains control characters.' }
+        if (-not (Test-Path -LiteralPath $_ -PathType Container)) { throw "AclScanPath '$_' does not exist or is not a folder." }
+        $true
+    })]
+    [string[]]$AclScanPath,
+
+    [ValidateRange(0, 10)]
+    [int]$AclScanDepth = 2,
+
+    [ValidateRange(1, 1000000)]
+    [int]$AclScanMaxItems = 5000,
+
+    [ValidateCount(1, 50)]
+    [ValidatePattern('^[A-Za-z0-9](?:[A-Za-z0-9\-\.]{0,252})$')]
+    [string[]]$UsageServer,
+
+    [ValidateRange(1, 90)]
+    [int]$UsageDays = 30,
+
+    [ValidateRange(1, 1000000)]
+    [int]$UsageMaxEvents = 20000,
+
+    [switch]$Force,
 
     [ValidatePattern('^[A-Za-z0-9](?:[A-Za-z0-9\-\.]{0,252})(?::\d{1,5})?$')]
     [string]$Server,
@@ -92,6 +168,7 @@ begin {
     $DomainSidRegex  = '^(S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10})-(\d{1,10})$'
     $PrivilegedDomainRids  = @(498, 500, 502, 512, 516, 517, 518, 519, 520, 521, 526, 527)
     $PrivilegedBuiltinRids = @(544, 548, 549, 550, 551)
+    $GatedRisks = @('Medium', 'Low')   # migration leftovers: subject to usage checks
     $Properties = @('sIDHistory', 'objectSid', 'sAMAccountName')
 
     $inputIds = @()
@@ -128,8 +205,6 @@ begin {
         return [string]$Value   # SecurityIdentifier.ToString() returns the S-1-... form
     }
 
-    # Always returns an array (possibly empty); callers still wrap with @() because
-    # PowerShell unrolls single-element arrays on return.
     function Get-SidHistoryValues {
         param($AdObject)
         $raw = Get-PropValue -InputObject $AdObject -Name 'sIDHistory'
@@ -159,6 +234,13 @@ begin {
             foreach ($p in $_.PSObject.Properties) { $row[$p.Name] = ConvertTo-SafeCsvValue $p.Value }
             [pscustomobject]$row
         } | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8 -WhatIf:$false -Confirm:$false
+    }
+
+    # Builds one regex that matches any of the given SIDs as a whole SID.
+    # Inputs are pre-validated against $SidPattern (digits, 'S' and '-' only), so no escaping is needed.
+    function New-SidRegex {
+        param([Parameter(Mandatory)][string[]]$Sids)
+        return '(?:' + ($Sids -join '|') + ')(?!\d)'
     }
 
     function Resolve-Account {
@@ -198,6 +280,107 @@ begin {
         if ($ForestDomainSids.ContainsKey($domSid))     { return @('Medium', 'IntraForest', $source) }
         if ($TrustedDomainSids.ContainsKey($domSid))    { return @('Medium', 'TrustedDomain', $source) }
         return @('Low', 'Orphaned', $source)
+    }
+
+    # Scans folder security descriptors (owner, group, DACL, SACL via SDDL) for the SIDs.
+    function Find-SidInAcl {
+        param(
+            [Parameter(Mandatory)][string[]]$Paths,
+            [Parameter(Mandatory)][string[]]$Sids,
+            [Parameter(Mandatory)][int]$Depth,
+            [Parameter(Mandatory)][int]$MaxItems
+        )
+        $sidRegex = New-SidRegex -Sids $Sids
+        foreach ($root in $Paths) {
+            Write-Host "Scanning permissions under $root (depth $Depth, max $MaxItems folders)..."
+            $scanned = 0
+            $denied = 0
+            $childLimit = $MaxItems - 1          # the root folder counts as one item
+            $children = @()
+            if ($childLimit -gt 0) {
+                $children = @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Depth $Depth -Force -ErrorAction SilentlyContinue -ErrorVariable listErrors |
+                              Select-Object -First $childLimit)
+            }
+            else { $listErrors = @() }
+            $folders = @(Get-Item -LiteralPath $root -Force) + $children
+            $denied += @($listErrors).Count
+
+            foreach ($f in $folders) {
+                $scanned++
+                $sddl = $null
+                try { $sddl = (Get-Acl -LiteralPath $f.FullName).Sddl }
+                catch { $denied++; continue }
+                if (-not $sddl -or $sddl -notmatch $sidRegex) { continue }
+                foreach ($sid in $Sids) {
+                    if ($sddl -match ($sid + '(?!\d)')) {
+                        [pscustomobject]@{ SidHistoryValue = $sid; Path = $f.FullName }
+                    }
+                }
+            }
+            if ($scanned -ge $MaxItems) { Write-Warning "$root : stopped at -AclScanMaxItems ($MaxItems); results may be incomplete." }
+            if ($denied -gt 0) { Write-Warning "$root : $denied folder(s) could not be read; results may be incomplete." }
+        }
+    }
+
+    # Searches event 4627 (Group membership information) for logon tokens carrying the SIDs.
+    function Find-SidInTokenEvents {
+        param(
+            [Parameter(Mandatory)][string[]]$Servers,
+            [Parameter(Mandatory)][string[]]$Sids,
+            [Parameter(Mandatory)][int]$Days,
+            [Parameter(Mandatory)][int]$MaxEvents,
+            [hashtable]$CredParams = @{}
+        )
+        $sidRegex = New-SidRegex -Sids $Sids
+        $start = (Get-Date).AddDays(-$Days)
+        foreach ($srv in $Servers) {
+            Write-Host "Searching event 4627 on $srv (last $Days days, max $MaxEvents events)..."
+            $events = @()
+            try {
+                $events = @(Get-WinEvent -ComputerName $srv -FilterHashtable @{ LogName = 'Security'; Id = 4627; StartTime = $start } `
+                            -MaxEvents $MaxEvents @CredParams -ErrorAction Stop)
+            }
+            catch {
+                if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+                    Write-Warning "$srv : no 4627 events in range. Confirm 'Audit Group Membership' is enabled, or this check proves nothing."
+                }
+                else {
+                    Write-Warning "$srv : event log query failed: $($_.Exception.Message)"
+                }
+                continue
+            }
+            if ($events.Count -ge $MaxEvents) { Write-Warning "$srv : reached -UsageMaxEvents ($MaxEvents); older events were not checked." }
+
+            $hits = @{}
+            foreach ($e in $events) {
+                $props = @($e.Properties)
+                if ($props.Count -lt 12) { continue }
+                $groups = [string]$props[11].Value      # GroupMembership field
+                if ($groups -notmatch $sidRegex) { continue }
+                foreach ($sid in $Sids) {
+                    if ($groups -match ($sid + '(?!\d)')) {
+                        $key = $sid
+                        if (-not $hits.ContainsKey($key)) {
+                            $hits[$key] = @{ Logons = 0; LastSeen = $e.TimeCreated; Account = '' }
+                        }
+                        $hits[$key].Logons++
+                        if ($e.TimeCreated -ge $hits[$key].LastSeen) {
+                            $hits[$key].LastSeen = $e.TimeCreated
+                            $hits[$key].Account = '{0}\{1}' -f [string]$props[6].Value, [string]$props[5].Value
+                        }
+                    }
+                }
+            }
+            foreach ($k in $hits.Keys) {
+                [pscustomobject]@{
+                    SidHistoryValue = $k
+                    Server          = $srv
+                    LogonCount      = $hits[$k].Logons
+                    LastSeen        = $hits[$k].LastSeen
+                    LastAccount     = $hits[$k].Account
+                }
+            }
+        }
     }
 
     # Prompts until at least one valid username is entered (max 3 attempts).
@@ -289,6 +472,9 @@ end {
                         Risk              = $risk[0]
                         Category          = $risk[1]
                         SourceDomain      = $risk[2]
+                        AclReferences     = 'Not checked'
+                        TokenUsage        = 'Not checked'
+                        InUse             = $false
                     }
                 }
             }
@@ -304,6 +490,51 @@ end {
             Write-Warning 'Critical values found (possible SID-History injection). Keep the backup CSV and review DC Security events 4738/4742/4765/4766.'
         }
 
+        #region Usage checks (read-only; run even with -WhatIf)
+        $gatedSids = @($findings | Where-Object { $GatedRisks -contains $_.Risk -and $_.SidHistoryValue -match $SidPattern } |
+                       ForEach-Object { $_.SidHistoryValue } | Select-Object -Unique)
+
+        if ($gatedSids.Count -gt 0) {
+            if ($AclScanPath) {
+                $aclHits = @(Find-SidInAcl -Paths $AclScanPath -Sids $gatedSids -Depth $AclScanDepth -MaxItems $AclScanMaxItems)
+                if ($aclHits.Count -gt 0) {
+                    $aclPath = Join-Path $outDir "SIDHistory_AclReferences_$timestamp.csv"
+                    Export-SafeCsv -Rows $aclHits -Path $aclPath
+                    Write-Host "Folders still referencing old SIDs (re-ACL work list): $aclPath"
+                }
+                foreach ($f in $findings) {
+                    if ($gatedSids -notcontains $f.SidHistoryValue) { continue }
+                    $n = @($aclHits | Where-Object { $_.SidHistoryValue -eq $f.SidHistoryValue }).Count
+                    $f.AclReferences = if ($n -gt 0) { "$n folder(s)" } else { 'None found' }
+                    if ($n -gt 0) { $f.InUse = $true }
+                }
+            }
+
+            if ($UsageServer) {
+                $tokenHits = @(Find-SidInTokenEvents -Servers $UsageServer -Sids $gatedSids -Days $UsageDays -MaxEvents $UsageMaxEvents -CredParams $credParams)
+                if ($tokenHits.Count -gt 0) {
+                    $usagePath = Join-Path $outDir "SIDHistory_TokenUsage_$timestamp.csv"
+                    Export-SafeCsv -Rows $tokenHits -Path $usagePath
+                    Write-Host "Logons still carrying old SIDs: $usagePath"
+                }
+                foreach ($f in $findings) {
+                    if ($gatedSids -notcontains $f.SidHistoryValue) { continue }
+                    $hit = @($tokenHits | Where-Object { $_.SidHistoryValue -eq $f.SidHistoryValue })
+                    if ($hit.Count -gt 0) {
+                        $total = ($hit | Measure-Object -Property LogonCount -Sum).Sum
+                        $f.TokenUsage = "$total logon(s) on $(@($hit | ForEach-Object { $_.Server }) -join ', ')"
+                        $f.InUse = $true
+                    }
+                    else { $f.TokenUsage = 'None found' }
+                }
+            }
+
+            if (-not $AclScanPath -and -not $UsageServer) {
+                Write-Warning ('{0} migration-leftover SID(s) were not checked for active use. Consider -AclScanPath and -UsageServer before removing them.' -f $gatedSids.Count)
+            }
+        }
+        #endregion
+
         # Backup must succeed before any change is made.
         $backupPath = Join-Path $outDir "SIDHistory_PreChangeBackup_$timestamp.csv"
         Export-SafeCsv -Rows $findings -Path $backupPath
@@ -311,33 +542,43 @@ end {
         Write-Host "Pre-change backup: $backupPath"
 
         $failures = 0
+        $kept = 0
         $executedBy = "$env:USERDOMAIN\$env:USERNAME"
 
         $results = @(
             foreach ($group in @($findings | Group-Object -Property ObjectGUID)) {
                 $members = @($group.Group)
                 $first = $members[0]
-                $sids = [string[]]@($members | ForEach-Object { $_.SidHistoryValue })
                 $status = @{}
 
-                if ($PSCmdlet.ShouldProcess($first.SamAccountName, "Remove $($sids.Count) sIDHistory value(s): $($sids -join ', ')")) {
-                    try {
-                        Set-ADObject -Identity $first.ObjectGUID -Remove @{ sIDHistory = $sids } @adParams
-                        $remaining = @(Get-SidHistoryValues (Get-ADObject -Identity $first.ObjectGUID -Properties sIDHistory @adParams))
-                        foreach ($s in $sids) {
-                            if ($remaining -contains $s) { $status[$s] = @('Failed', 'Value still present after removal.'); $failures++ }
-                            else { $status[$s] = @('Removed', '') }
+                # Values in use are kept unless -Force; Critical/High are never gated.
+                $blocked = @($members | Where-Object { $_.InUse -and -not $Force })
+                foreach ($b in $blocked) {
+                    $status[$b.SidHistoryValue] = @('Kept', 'Still in use; re-ACL resources, then re-run (or use -Force).')
+                    $kept++
+                }
+                $sids = [string[]]@($members | Where-Object { -not ($_.InUse -and -not $Force) } | ForEach-Object { $_.SidHistoryValue })
+
+                if ($sids.Count -gt 0) {
+                    if ($PSCmdlet.ShouldProcess($first.SamAccountName, "Remove $($sids.Count) sIDHistory value(s): $($sids -join ', ')")) {
+                        try {
+                            Set-ADObject -Identity $first.ObjectGUID -Remove @{ sIDHistory = $sids } @adParams
+                            $remaining = @(Get-SidHistoryValues (Get-ADObject -Identity $first.ObjectGUID -Properties sIDHistory @adParams))
+                            foreach ($s in $sids) {
+                                if ($remaining -contains $s) { $status[$s] = @('Failed', 'Value still present after removal.'); $failures++ }
+                                else { $status[$s] = @('Removed', '') }
+                            }
+                        }
+                        catch {
+                            $msg = $_.Exception.Message
+                            foreach ($s in $sids) { $status[$s] = @('Error', $msg) }
+                            $failures++
+                            Write-Warning "Failed on '$($first.SamAccountName)': $msg"
                         }
                     }
-                    catch {
-                        $msg = $_.Exception.Message
-                        foreach ($s in $sids) { $status[$s] = @('Error', $msg) }
-                        $failures++
-                        Write-Warning "Failed on '$($first.SamAccountName)': $msg"
+                    else {
+                        foreach ($s in $sids) { $status[$s] = @('Skipped', 'WhatIf or declined at confirmation.') }
                     }
-                }
-                else {
-                    foreach ($s in $sids) { $status[$s] = @('Skipped', 'WhatIf or declined at confirmation.') }
                 }
 
                 foreach ($f in $members) {
@@ -348,6 +589,8 @@ end {
                         SidHistoryValue   = $f.SidHistoryValue
                         Risk              = $f.Risk
                         Category          = $f.Category
+                        AclReferences     = $f.AclReferences
+                        TokenUsage        = $f.TokenUsage
                         Status            = $status[$f.SidHistoryValue][0]
                         Detail            = $status[$f.SidHistoryValue][1]
                         DomainController  = $adParams['Server']
@@ -360,9 +603,10 @@ end {
         $resultsPath = Join-Path $outDir "SIDHistory_Results_$timestamp.csv"
         Export-SafeCsv -Rows $results -Path $resultsPath
         Write-Host "Results: $resultsPath"
-        $results | Format-Table SamAccountName, SidHistoryValue, Risk, Status -AutoSize | Out-Host
+        $results | Format-Table SamAccountName, SidHistoryValue, Risk, AclReferences, TokenUsage, Status -AutoSize | Out-Host
 
         if ($failures -gt 0 -or $notFound -gt 0) { exit 1 }
+        if ($kept -gt 0) { exit 2 }
         exit 0
     }
     catch {
