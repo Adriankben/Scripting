@@ -13,7 +13,7 @@ ExecStart=-/sbin/agetty --autologin your_username --noclear %I $TERM
 Save and exit (Ctrl + X, then Y, then Enter).
 
 Reload systemd and restart the service:
-sudo systemctl daemon-reexec
+sudo systemctl daemon-reload
 sudo systemctl restart getty@tty1
 
 ..For Systems Using GDM (GNOME Desktop)

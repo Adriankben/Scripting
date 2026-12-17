@@ -12,7 +12,7 @@ $paths = @(
 
 foreach ($path in $paths) {
     if (Test-Path $path) {
-        icacls "$path" /grant Everyone:(OI)(CI)F /T /C
+        icacls "$path" /grant 'Everyone:(OI)(CI)F' /T /C   # quoted: PowerShell would otherwise treat (OI)(CI) as code
     } else {
         Write-Host "Path not found: $path"
     }

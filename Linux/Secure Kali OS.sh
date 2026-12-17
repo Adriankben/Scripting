@@ -5,12 +5,14 @@ sudo apt update && sudo apt upgrade -y && sudo apt full-upgrade -y && sudo apt a
 sudo apt install ufw -y
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
-sudo ufw enable
 
-# Allow necessary protocols/ports
+# Allow necessary protocols/ports BEFORE enabling, or an SSH session is cut off
 sudo ufw allow ssh          # Default SSH port 22 (change if needed)
 # Example for custom SSH port:
 # sudo ufw allow 2222/tcp   
+
+# --force skips the interactive y/n prompt
+sudo ufw --force enable
 
 # Install and Configure Fail2Ban
 sudo apt install fail2ban -y
@@ -31,7 +33,7 @@ sudo lynis audit system
 # Install and run rkhunter for rootkit detection
 sudo apt install rkhunter -y
 sudo rkhunter --update
-sudo rkhunter --check
+sudo rkhunter --check --skip-keypress   # --skip-keypress: don't pause between checks
 
 # -----------------------------------------
 # SSH Hardening
