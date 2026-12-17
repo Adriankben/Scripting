@@ -85,9 +85,12 @@ function Install-Updates {
     try {
         Write-Host "Installing updates..." -ForegroundColor Cyan
         foreach ($update in $UpdatesToInstall) {
-            Write-Host "Installing: $($update.Title) [$($update.KBArticleIDs)]" -ForegroundColor Yellow
-            Install-WindowsUpdate -KBArticleID $update.KBArticleIDs -AcceptAll -AutoReboot -ErrorAction Stop
+            Write-Host "Pending: $($update.Title) [$($update.KBArticleIDs)]" -ForegroundColor Yellow
         }
+        # -MicrosoftUpdate must match the scan, or updates for other Microsoft products are not found
+        # at install time. One call installs everything, then restarts once if needed; calling it per
+        # update with -AutoReboot restarts after the first update that needs it.
+        Install-WindowsUpdate -MicrosoftUpdate -AcceptAll -AutoReboot -ErrorAction Stop
         Write-Host "All updates installed." -ForegroundColor Green
     } catch {
         Handle-Error "Failed during update installation: $_"

@@ -1,5 +1,5 @@
 ﻿$fileName = 'AzureADPasswordProtectionProxySetup.exe'
-$custArgs = '/quiet /norestart'  # Custom arguments for the installation
+$custArgs = '/quiet'  # Microsoft's documented silent switch for the proxy installer (/norestart is for the DC agent MSI)
 
 # Define the path for the file
 $filepath = "$env:TEMP"  # Destination directory for the EXE

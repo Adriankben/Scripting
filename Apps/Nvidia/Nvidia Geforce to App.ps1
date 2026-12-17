@@ -4,6 +4,7 @@
 # - If GeForce Experience is installed, uninstall it
 # - Download and install latest NVIDIA App from NVIDIA's official page
 # - Optionally install latest NVIDIA driver silently if a direct driver EXE URL is supplied
+#   (needs 7-Zip installed in Program Files to extract the driver package)
 
 $ErrorActionPreference = 'Stop'
 
@@ -166,43 +167,50 @@ function Uninstall-GeForceExperience {
 
         Write-Log "Attempting silent uninstall..."
 
-        # MSI uninstall
+        # MSI uninstall ($uninstallArgs, not $args, which is a PowerShell automatic variable)
         if ($uninstall -match 'MsiExec\.exe') {
-            $args = $uninstall -replace '(?i).*MsiExec\.exe', ''
-            $args = $args.Trim()
+            $uninstallArgs = $uninstall -replace '(?i).*MsiExec\.exe', ''
+            $uninstallArgs = $uninstallArgs.Trim()
 
-            if ($args -notmatch '/x') {
-                $args = $args -replace '(?i)/I', '/X'
+            if ($uninstallArgs -notmatch '/x') {
+                $uninstallArgs = $uninstallArgs -replace '(?i)/I', '/X'
             }
 
-            if ($args -notmatch '(?i)/qn') {
-                $args += ' /qn /norestart'
+            if ($uninstallArgs -notmatch '(?i)/qn') {
+                $uninstallArgs += ' /qn /norestart'
             }
 
-            Start-Process -FilePath "msiexec.exe" -ArgumentList $args -Wait -NoNewWindow
+            Start-Process -FilePath "msiexec.exe" -ArgumentList $uninstallArgs -Wait -NoNewWindow
         }
         else {
             # EXE uninstall
             $exe = $null
-            $args = $null
+            $uninstallArgs = $null
 
             if ($uninstall.StartsWith('"')) {
                 $parts = $uninstall -split '"'
                 $exe = $parts[1]
-                $args = ($parts[2..($parts.Length - 1)] -join '"').Trim()
+                $uninstallArgs = ($parts[2..($parts.Length - 1)] -join '"').Trim()
             }
             else {
                 $split = $uninstall.Split(' ', 2)
                 $exe = $split[0]
-                $args = if ($split.Count -gt 1) { $split[1] } else { '' }
+                $uninstallArgs = if ($split.Count -gt 1) { $split[1] } else { '' }
             }
 
-            # Common silent flags if none exist
-            if ($args -notmatch '(?i)/quiet|/qn|/s|/silent') {
-                $args = "$args /S"
+            if ($uninstall -match '(?i)NVI2\.DLL') {
+                # NVIDIA's installer core (RunDll32 NVI2.DLL,UninstallPackage ...) takes -silent, not /S.
+                # -n suppresses the reboot prompt.
+                if ($uninstallArgs -notmatch '(?i)(^|\s)-silent(\s|$)') {
+                    $uninstallArgs = "$uninstallArgs -silent -n"
+                }
+            }
+            elseif ($uninstallArgs -notmatch '(?i)/quiet|/qn|/s|/silent') {
+                # Older standalone uninstallers (NSIS) use /S
+                $uninstallArgs = "$uninstallArgs /S"
             }
 
-            Start-Process -FilePath $exe -ArgumentList $args -Wait -NoNewWindow
+            Start-Process -FilePath $exe -ArgumentList $uninstallArgs -Wait -NoNewWindow
         }
 
         Write-Log "Uninstall attempt completed for GeForce Experience."
@@ -239,8 +247,9 @@ function Install-NvidiaApp {
     Invoke-WebRequest -Uri $appUrl -OutFile $appExe -UseBasicParsing
     Assert-NvidiaSignature $appExe
 
+    # NVIDIA's installer uses dash switches: -s silent, -noreboot, -noeula
     Write-Log "Installing NVIDIA App silently..."
-    Start-Process -FilePath $appExe -ArgumentList "/s" -Wait -NoNewWindow
+    Start-Process -FilePath $appExe -ArgumentList "-s -noreboot -noeula" -Wait -NoNewWindow
 
     Write-Log "NVIDIA App install complete."
 }
@@ -261,8 +270,19 @@ function Install-NvidiaDriverFromUrl {
     Invoke-WebRequest -Uri $Url -OutFile $driverExe -UseBasicParsing
     Assert-NvidiaSignature $driverExe
 
-    Write-Log "Extracting driver package..."
-    Start-Process -FilePath $driverExe -ArgumentList "-s -extractonly `"$extractDir`"" -Wait -NoNewWindow
+    # The driver package is a self-extracting archive with no documented "extract only" switch
+    # (running it with -s extracts and then launches the full installer). Extract it with 7-Zip
+    # instead: "x" keeps folder structure, -o<dir> sets the output folder (no space), -y answers yes.
+    $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+    if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) {
+        throw "7-Zip is required to extract the driver package and was not found at $sevenZip."
+    }
+
+    Write-Log "Extracting driver package with 7-Zip..."
+    $extract = Start-Process -FilePath $sevenZip -ArgumentList @('x', "`"$driverExe`"", "-o`"$extractDir`"", '-y') -Wait -NoNewWindow -PassThru
+    if ($extract.ExitCode -ne 0) {
+        throw "7-Zip could not extract the driver package (exit code $($extract.ExitCode))."
+    }
 
     # Only the setup.exe extracted into the locked-down run folder is used. Searching shared
     # locations such as C:\NVIDIA is unsafe, as standard users can create files there.

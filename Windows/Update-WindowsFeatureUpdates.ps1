@@ -63,12 +63,15 @@ try {
         Write-Host "`nFeature updates found: $($updates.Count)`n" -ForegroundColor Green
 
         foreach ($update in $updates) {
-            try {
-                Write-Host "Installing: $($update.Title)" -ForegroundColor Yellow
-                Install-WindowsUpdate -KBArticleID $update.KBArticleIDs -AcceptAll -AutoReboot -ErrorAction Stop
-            } catch {
-                Handle-Error "Failed to install feature update '$($update.Title)': $_"
-            }
+            Write-Host "Pending: $($update.Title)" -ForegroundColor Yellow
+        }
+        try {
+            # Same -MicrosoftUpdate source as the scan, filtered by title ((?i) = case-insensitive, as
+            # Microsoft titles them "Feature update to Windows ..."). One call so -AutoReboot restarts
+            # only after the install.
+            Install-WindowsUpdate -MicrosoftUpdate -Title '(?i)Feature Update' -AcceptAll -AutoReboot -ErrorAction Stop
+        } catch {
+            Handle-Error "Failed to install feature update: $_"
         }
     } else {
         Write-Host "No feature updates available." -ForegroundColor Yellow

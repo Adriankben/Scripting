@@ -53,9 +53,11 @@ function Install-Updates {
     try {
         Write-Host "Starting the installation of updates..." -ForegroundColor Cyan
         $UpdatesToInstall | ForEach-Object {
-            Write-Host "Installing update: $($_.KBArticleIDs)" -ForegroundColor Yellow
-            Install-WindowsUpdate -KBArticleID $_.KBArticleIDs -AcceptAll -AutoReboot
+            Write-Host "Pending: $($_.Title)" -ForegroundColor Yellow
         }
+        # One call installs everything found, then restarts once if needed. Calling it per update
+        # with -AutoReboot restarts after the first update that needs it, so the rest never install.
+        Install-WindowsUpdate -AcceptAll -AutoReboot
         Write-Host "Updates installation completed successfully." -ForegroundColor Green
     } catch {
         Handle-Error "Failed to install updates: $_"
