@@ -1,4 +1,4 @@
-Sysmon64 - u force
+Sysmon64.exe -u force
 
 $ErrorActionPreference = "Stop"
 
