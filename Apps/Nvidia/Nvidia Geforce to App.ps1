@@ -12,13 +12,115 @@ $ErrorActionPreference = 'Stop'
 # If you want full unattended driver install, paste the exact NVIDIA driver .exe URL here.
 $DriverExeUrl = ""
 
-# Working folder
+# Working folder, restricted to SYSTEM and Administrators. Each run uses its own subfolder,
+# which is deleted at the end.
 $WorkRoot = Join-Path $env:ProgramData "NVIDIA-App-Upgrade"
-New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
+$RunDir   = $null
+
+# Every downloaded or extracted installer must be validly signed by NVIDIA
+$NvidiaSigner = 'O=NVIDIA Corporation(,|$)'
+$AdminsSid    = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
 
 function Write-Log {
     param([string]$Message)
     Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
+}
+
+function Test-IsReparsePoint([string]$Path) {
+    return [bool]([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-TreeEntrySafely([string]$Path) {
+    # Lists every entry under a folder without following junctions or symbolic links
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $directory = $stack.Pop()
+        foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
+            $entry
+            $attributes = [IO.File]::GetAttributes($entry)
+            if (($attributes -band [IO.FileAttributes]::Directory) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $stack.Push($entry)
+            }
+        }
+    }
+}
+
+function Get-TrustedOwnerSids {
+    # SYSTEM, the Administrators group, the current account and direct members of local Administrators
+    $sids = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    try {
+        $sids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+    } catch {
+        # Get-LocalGroupMember fails when the group contains orphaned SIDs; the fixed list still applies
+    }
+    return $sids
+}
+
+function Initialize-SecureFolder([string]$Path) {
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sidValue in 'S-1-5-18', 'S-1-5-32-544') {
+        $sid  = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+        $security.AddAccessRule($rule)
+    }
+    $security.SetOwner($AdminsSid)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        [void][IO.Directory]::CreateDirectory($Path, $security)
+    }
+
+    # Check the folder and everything in it before using it. CreateDirectory also succeeds on an
+    # existing folder, so a folder a standard user created first is caught here.
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer -or (Test-IsReparsePoint $Path)) {
+        throw "$Path is not a plain folder. Investigate before running again; nothing was changed."
+    }
+    $trusted = Get-TrustedOwnerSids
+    foreach ($entry in @($Path) + @(Get-TreeEntrySafely $Path)) {
+        if (Test-IsReparsePoint $entry) {
+            throw "Junction or symbolic link found in the working folder: $entry. Investigate before running again; nothing was changed."
+        }
+        $owner = (Get-Acl -LiteralPath $entry).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($trusted -notcontains $owner) {
+            throw "$entry is owned by $owner, which is not SYSTEM or an administrator. Investigate before running again; nothing was changed."
+        }
+    }
+
+    $item.SetAccessControl($security)
+}
+
+function Remove-RunFolder([string]$Path) {
+    # Deletes the run folder, but not if it contains a junction or symbolic link
+    try {
+        if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+        foreach ($entry in @($Path) + @(Get-TreeEntrySafely $Path)) {
+            if (Test-IsReparsePoint $entry) {
+                Write-Log "Not deleting $Path because it contains a junction or symbolic link ($entry)."
+                return
+            }
+        }
+        Remove-Item -LiteralPath $Path -Recurse -Force
+    } catch {
+        Write-Log "Cleanup of $Path incomplete: $($_.Exception.Message)"
+    }
+}
+
+function Assert-NvidiaUrl([string]$Url) {
+    $uri = $null
+    if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.Host -notmatch '(^|\.)nvidia\.com$') {
+        throw "Refusing to download from '$Url'. Only HTTPS links on nvidia.com are allowed."
+    }
+}
+
+function Assert-NvidiaSignature([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    $subject = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { '<none>' }
+    if ($signature.Status -ne 'Valid' -or $subject -notmatch $NvidiaSigner) {
+        throw "Signature check failed for $(Split-Path $Path -Leaf): status $($signature.Status), signer $subject"
+    }
+    Write-Log "Signature valid (NVIDIA Corporation): $(Split-Path $Path -Leaf)"
 }
 
 function Test-NvidiaGpuPresent {
@@ -112,9 +214,10 @@ function Get-NvidiaAppDownloadUrl {
     Write-Log "Getting NVIDIA App download link from official NVIDIA page..."
     $resp = Invoke-WebRequest -Uri $pageUrl -UseBasicParsing
 
+    # Only accept installer links hosted on nvidia.com
     $patterns = @(
-        'https://[A-Za-z0-9\.-]+/nvapp/client/[0-9\.]+/NVIDIA_app_v[0-9\.]+\.exe',
-        'https://[A-Za-z0-9\.-]+/nvapp/client/[0-9\.]+/NVIDIA_app_beta_v[0-9\.]+\.exe'
+        'https://([A-Za-z0-9-]+\.)*nvidia\.com/nvapp/client/[0-9\.]+/NVIDIA_app_v[0-9\.]+\.exe',
+        'https://([A-Za-z0-9-]+\.)*nvidia\.com/nvapp/client/[0-9\.]+/NVIDIA_app_beta_v[0-9\.]+\.exe'
     )
 
     foreach ($pattern in $patterns) {
@@ -129,10 +232,12 @@ function Get-NvidiaAppDownloadUrl {
 
 function Install-NvidiaApp {
     $appUrl = Get-NvidiaAppDownloadUrl
-    $appExe = Join-Path $WorkRoot "NVIDIA_App.exe"
+    Assert-NvidiaUrl $appUrl
+    $appExe = Join-Path $RunDir "NVIDIA_App.exe"
 
     Write-Log "Downloading NVIDIA App..."
     Invoke-WebRequest -Uri $appUrl -OutFile $appExe -UseBasicParsing
+    Assert-NvidiaSignature $appExe
 
     Write-Log "Installing NVIDIA App silently..."
     Start-Process -FilePath $appExe -ArgumentList "/s" -Wait -NoNewWindow
@@ -146,41 +251,26 @@ function Install-NvidiaDriverFromUrl {
         [string]$Url
     )
 
-    $driverExe = Join-Path $WorkRoot "NVIDIA_Driver.exe"
-    $extractDir = Join-Path $WorkRoot "DriverExtract"
+    Assert-NvidiaUrl $Url
 
-    if (Test-Path $extractDir) {
-        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    $driverExe = Join-Path $RunDir "NVIDIA_Driver.exe"
+    $extractDir = Join-Path $RunDir "DriverExtract"
     New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
 
     Write-Log "Downloading NVIDIA driver package..."
     Invoke-WebRequest -Uri $Url -OutFile $driverExe -UseBasicParsing
+    Assert-NvidiaSignature $driverExe
 
     Write-Log "Extracting driver package..."
-    # NVIDIA driver packages usually support extraction via -s -extractonly or by launching once.
-    # This sequence handles most current packages.
-    Start-Process -FilePath $driverExe -ArgumentList "-s -extractonly `"$extractDir`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+    Start-Process -FilePath $driverExe -ArgumentList "-s -extractonly `"$extractDir`"" -Wait -NoNewWindow
 
-    if (-not (Test-Path (Join-Path $extractDir "setup.exe"))) {
-        Write-Log "Primary extraction method did not expose setup.exe. Trying alternate extraction..."
-        Start-Process -FilePath $driverExe -ArgumentList "-s" -Wait -NoNewWindow -ErrorAction SilentlyContinue
-
-        # Fallback: search common NVIDIA extraction locations
-        $setup = Get-ChildItem "C:\NVIDIA" -Filter setup.exe -Recurse -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-
-        if ($setup) {
-            $setupPath = $setup.FullName
-        }
-        else {
-            throw "Could not locate extracted NVIDIA driver setup.exe."
-        }
+    # Only the setup.exe extracted into the locked-down run folder is used. Searching shared
+    # locations such as C:\NVIDIA is unsafe, as standard users can create files there.
+    $setupPath = Join-Path $extractDir "setup.exe"
+    if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
+        throw "The driver package did not extract setup.exe to $extractDir. Check that the URL points to a standard NVIDIA display driver package."
     }
-    else {
-        $setupPath = Join-Path $extractDir "setup.exe"
-    }
+    Assert-NvidiaSignature $setupPath
 
     Write-Log "Installing NVIDIA display driver silently..."
     Start-Process -FilePath $setupPath -ArgumentList "-s -n Display.Driver" -Wait -NoNewWindow
@@ -199,16 +289,30 @@ if (-not $gpu) {
 
 Write-Log "Detected NVIDIA GPU: $($gpu.Name)"
 
-Uninstall-GeForceExperience
-Install-NvidiaApp
+$exitCode = 0
+try {
+    Initialize-SecureFolder $WorkRoot
+    $RunDir = Join-Path $WorkRoot ("run-" + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($RunDir)
 
-if (-not [string]::IsNullOrWhiteSpace($DriverExeUrl)) {
-    Install-NvidiaDriverFromUrl -Url $DriverExeUrl
-}
-else {
-    Write-Log "Driver URL not supplied. NVIDIA App installed/updated, but driver package install was skipped."
-    Write-Log "For fully silent latest driver deployment, supply the direct NVIDIA driver .exe URL."
-}
+    Uninstall-GeForceExperience
+    Install-NvidiaApp
 
-Write-Log "Completed."
-exit 0
+    if (-not [string]::IsNullOrWhiteSpace($DriverExeUrl)) {
+        Install-NvidiaDriverFromUrl -Url $DriverExeUrl
+    }
+    else {
+        Write-Log "Driver URL not supplied. NVIDIA App installed/updated, but driver package install was skipped."
+        Write-Log "For fully silent latest driver deployment, supply the direct NVIDIA driver .exe URL."
+    }
+
+    Write-Log "Completed."
+}
+catch {
+    Write-Log "FAILED: $($_.Exception.Message)"
+    $exitCode = 1
+}
+finally {
+    Remove-RunFolder $RunDir
+}
+exit $exitCode
