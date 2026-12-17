@@ -34,6 +34,8 @@ Exit codes: `0` installed and all tests passed, `1` install failed, `2` installe
 - The App Installer bundle, every dependency package and the VC++ installer must carry a valid Microsoft Corporation Authenticode signature.
 - Online downloads are checked against the SHA256 digests GitHub publishes. Offline installs check every file against `hashes.json`, and `hashes.json` against `-ManifestHash`.
 - Files are copied from the share before they're checked and installed, so the share can't change mid-install. Make the share read-only for the install accounts.
+- The working folder (`C:\ProgramData\WinGetInstall` by default) holds the rollback state, the permissions backup and downloaded installers. Both scripts restrict it to SYSTEM and Administrators, give it and its contents to the Administrators group, and stop without changing anything if it contains a junction or symbolic link or a file owned by an account that isn't SYSTEM or an administrator. Any admin account or SYSTEM can run the scripts after another account has.
+- The uninstall script only restores a permissions backup kept in the working folder, only onto `C:\Program Files\WindowsApps`, and only runs the saved VC++ installer if it is validly signed by Microsoft.
 
 ## Security change: WindowsApps folder permission
 

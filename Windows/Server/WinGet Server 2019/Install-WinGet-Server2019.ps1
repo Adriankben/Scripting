@@ -36,6 +36,9 @@
       7. Tests winget: --version, source update, search, show, list, upgrade (dry run).
 
     Logs: C:\ProgramData\WinGetInstall\install-<timestamp>.log
+    The working folder is restricted to SYSTEM and Administrators and owned by the Administrators group.
+    The script stops without changing anything if the folder, or anything in it, is a junction or symbolic
+    link or is owned by an account that is not SYSTEM or an administrator.
     Exit codes: 0 = installed and all tests passed, 1 = install failed, 2 = installed but tests failed.
 
 .PARAMETER Version
@@ -79,7 +82,127 @@ $ProgressPreference    = 'SilentlyContinue'   # Invoke-WebRequest is very slow o
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Mode = $PSCmdlet.ParameterSetName
-$null = New-Item -ItemType Directory -Path $WorkDir -Force
+
+# ---------------------------------------------------------------- secure working folder
+# The working folder holds the rollback state, the WindowsApps permission backup and downloaded
+# installers, all of which are later used with administrator rights. It is restricted to SYSTEM and
+# Administrators, owned by the Administrators group, and checked for planted links or files before use.
+$AdminsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+
+function Get-TrustedOwnerSids {
+    # SYSTEM, the Administrators group, the current account and direct members of local Administrators
+    $sids = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    try {
+        $sids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+    } catch {
+        # Get-LocalGroupMember fails when the group contains orphaned SIDs; the fixed list still applies
+    }
+    return $sids
+}
+
+function Test-IsReparsePoint([string]$Path) {
+    return [bool]([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-TreeEntrySafely([string]$Path) {
+    # Lists every entry under a folder without following junctions or symbolic links
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $directory = $stack.Pop()
+        foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
+            $entry
+            $attributes = [IO.File]::GetAttributes($entry)
+            if (($attributes -band [IO.FileAttributes]::Directory) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $stack.Push($entry)
+            }
+        }
+    }
+}
+
+function Assert-NoReparsePoints([string]$Path) {
+    if (Test-IsReparsePoint $Path) { throw "Refusing to delete $Path because it is a junction or symbolic link." }
+    foreach ($entry in @(Get-TreeEntrySafely $Path)) {
+        if (Test-IsReparsePoint $entry) { throw "Refusing to delete $Path because it contains a junction or symbolic link ($entry)." }
+    }
+}
+
+function Initialize-SecureWorkDir([string]$Path) {
+    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run this script from an elevated (Administrator) PowerShell.'
+    }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $systemFolders = @($env:SystemDrive, $env:SystemRoot, $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Split-Path $env:PUBLIC -Parent)) |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    if (-not (Split-Path $full -Parent) -or $systemFolders -contains $full) {
+        throw "WorkDir '$full' is a drive root or system folder. Use a dedicated folder, such as the default $env:ProgramData\WinGetInstall."
+    }
+
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sidValue in 'S-1-5-18', 'S-1-5-32-544') {
+        $sid  = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+        $security.AddAccessRule($rule)
+    }
+    $security.SetOwner($AdminsSid)
+
+    if (-not (Test-Path -LiteralPath $full)) {
+        [void][IO.Directory]::CreateDirectory($full, $security)
+    }
+
+    # Check the folder and everything in it before changing anything. CreateDirectory also succeeds
+    # on an existing folder, so a folder someone else created first is caught here.
+    $item = Get-Item -LiteralPath $full -Force
+    if (-not $item.PSIsContainer -or (Test-IsReparsePoint $full)) {
+        throw "$full is not a plain folder. Investigate before running again; nothing was changed."
+    }
+    $trusted = Get-TrustedOwnerSids
+    foreach ($entry in @($full) + @(Get-TreeEntrySafely $full)) {
+        if (Test-IsReparsePoint $entry) {
+            throw "Junction or symbolic link found in the working folder: $entry. Investigate before running again; nothing was changed."
+        }
+        $owner = (Get-Acl -LiteralPath $entry).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($trusted -notcontains $owner) {
+            throw "$entry is owned by $owner, which is not SYSTEM or an administrator. Investigate before running again; nothing was changed."
+        }
+    }
+
+    $item.SetAccessControl($security)
+}
+
+function Set-WorkDirOwnership([string]$Path) {
+    # Gives everything in the working folder to the Administrators group, so the next run passes the
+    # owner check whichever admin account or SYSTEM runs it
+    try {
+        foreach ($entry in @($Path) + @(Get-TreeEntrySafely $Path)) {
+            if (Test-IsReparsePoint $entry) { continue }
+            $fsItem = Get-Item -LiteralPath $entry -Force
+            $sec = $fsItem.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+            if (-not $sec.GetOwner([Security.Principal.SecurityIdentifier]).Equals($AdminsSid)) {
+                $sec.SetOwner($AdminsSid)
+                $fsItem.SetAccessControl($sec)
+            }
+        }
+    } catch {
+        Write-Host ('[WARN] Could not give {0} to the Administrators group: {1}' -f $Path, $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+function Complete-Run([int]$Code) {
+    try { Stop-Transcript | Out-Null } catch { }
+    Set-WorkDirOwnership $WorkDir
+    exit $Code
+}
+
+try {
+    Initialize-SecureWorkDir $WorkDir
+} catch {
+    Write-Host "[FAIL] $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
+
 $stamp     = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logFile   = Join-Path $WorkDir "install-$stamp.log"
 $stateFile = Join-Path $WorkDir 'rollback-state.json'
@@ -313,12 +436,10 @@ if ($Mode -eq 'Stage') {
         Write-Host "`nhashes.json SHA256: $mh" -ForegroundColor Green
         Write-Host "Deploy with:`n  .\Install-WinGet-Server2019.ps1 -SourcePath '$StageTo' -ManifestHash $mh"
         Write-Host 'Make the share read-only for the accounts that run the install.'
-        Stop-Transcript | Out-Null
-        exit 0
+        Complete-Run 0
     } catch {
         Write-Fail $_.Exception.Message
-        Stop-Transcript | Out-Null
-        exit 1
+        Complete-Run 1
     }
 }
 
@@ -421,7 +542,7 @@ try {
 
     # ---------------------------------------------------------------- 5. install
     $depsDir = Join-Path $dlDir 'deps'
-    if (Test-Path $depsDir) { Remove-Item $depsDir -Recurse -Force }
+    if (Test-Path $depsDir) { Assert-NoReparsePoints $depsDir; Remove-Item -LiteralPath $depsDir -Recurse -Force }
     Expand-Archive $depsZip -DestinationPath $depsDir -Force
     $depPkgs = @(Get-ChildItem $depsDir -Recurse -Include *.appx,*.msix |
                  Where-Object { $_.FullName -match '\\x64\\' -or $_.Name -match '_x64' } |
@@ -489,12 +610,11 @@ try {
 catch {
     Write-Fail $_.Exception.Message
     Write-Host "To undo partial changes run: .\Uninstall-WinGet-Server2019.ps1 -WorkDir '$WorkDir'" -ForegroundColor Yellow
-    Stop-Transcript | Out-Null
-    exit 1
+    Complete-Run 1
 }
 
 # -------------------------------------------------------------------- 7. tests
-if ($SkipTest) { Stop-Transcript | Out-Null; exit 0 }
+if ($SkipTest) { Complete-Run 0 }
 
 Write-Step 'Testing winget'
 $wingetExe = $wingetRun
@@ -521,11 +641,10 @@ $results.GetEnumerator() | ForEach-Object {
 }
 Write-Host "`nLog: $logFile"
 Write-Host "Rollback state: $stateFile"
-Stop-Transcript | Out-Null
 
 if ($results.Values -contains 'PASS' -and -not ($results.Values | Where-Object { $_ -ne 'PASS' })) {
     Write-Host "`nwinget is installed and working. Use '--source winget' in scripts (the msstore source is unreliable on Server)." -ForegroundColor Green
-    exit 0
+    Complete-Run 0
 }
 Write-Host "`nwinget installed but some tests failed. Check the log; to undo, run .\Uninstall-WinGet-Server2019.ps1" -ForegroundColor Yellow
-exit 2
+Complete-Run 2

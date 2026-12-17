@@ -32,7 +32,126 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'   # keep going so one failed step doesn't block the rest
-$null = New-Item -ItemType Directory -Path $WorkDir -Force
+# ---------------------------------------------------------------- secure working folder
+# The working folder holds the rollback state, the WindowsApps permission backup and downloaded
+# installers, all of which are later used with administrator rights. It is restricted to SYSTEM and
+# Administrators, owned by the Administrators group, and checked for planted links or files before use.
+$AdminsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+
+function Get-TrustedOwnerSids {
+    # SYSTEM, the Administrators group, the current account and direct members of local Administrators
+    $sids = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    try {
+        $sids += @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+    } catch {
+        # Get-LocalGroupMember fails when the group contains orphaned SIDs; the fixed list still applies
+    }
+    return $sids
+}
+
+function Test-IsReparsePoint([string]$Path) {
+    return [bool]([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-TreeEntrySafely([string]$Path) {
+    # Lists every entry under a folder without following junctions or symbolic links
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $directory = $stack.Pop()
+        foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
+            $entry
+            $attributes = [IO.File]::GetAttributes($entry)
+            if (($attributes -band [IO.FileAttributes]::Directory) -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $stack.Push($entry)
+            }
+        }
+    }
+}
+
+function Assert-NoReparsePoints([string]$Path) {
+    if (Test-IsReparsePoint $Path) { throw "Refusing to delete $Path because it is a junction or symbolic link." }
+    foreach ($entry in @(Get-TreeEntrySafely $Path)) {
+        if (Test-IsReparsePoint $entry) { throw "Refusing to delete $Path because it contains a junction or symbolic link ($entry)." }
+    }
+}
+
+function Initialize-SecureWorkDir([string]$Path) {
+    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Run this script from an elevated (Administrator) PowerShell.'
+    }
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $systemFolders = @($env:SystemDrive, $env:SystemRoot, $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Split-Path $env:PUBLIC -Parent)) |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    if (-not (Split-Path $full -Parent) -or $systemFolders -contains $full) {
+        throw "WorkDir '$full' is a drive root or system folder. Use a dedicated folder, such as the default $env:ProgramData\WinGetInstall."
+    }
+
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sidValue in 'S-1-5-18', 'S-1-5-32-544') {
+        $sid  = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+        $security.AddAccessRule($rule)
+    }
+    $security.SetOwner($AdminsSid)
+
+    if (-not (Test-Path -LiteralPath $full)) {
+        [void][IO.Directory]::CreateDirectory($full, $security)
+    }
+
+    # Check the folder and everything in it before changing anything. CreateDirectory also succeeds
+    # on an existing folder, so a folder someone else created first is caught here.
+    $item = Get-Item -LiteralPath $full -Force
+    if (-not $item.PSIsContainer -or (Test-IsReparsePoint $full)) {
+        throw "$full is not a plain folder. Investigate before running again; nothing was changed."
+    }
+    $trusted = Get-TrustedOwnerSids
+    foreach ($entry in @($full) + @(Get-TreeEntrySafely $full)) {
+        if (Test-IsReparsePoint $entry) {
+            throw "Junction or symbolic link found in the working folder: $entry. Investigate before running again; nothing was changed."
+        }
+        $owner = (Get-Acl -LiteralPath $entry).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($trusted -notcontains $owner) {
+            throw "$entry is owned by $owner, which is not SYSTEM or an administrator. Investigate before running again; nothing was changed."
+        }
+    }
+
+    $item.SetAccessControl($security)
+}
+
+function Set-WorkDirOwnership([string]$Path) {
+    # Gives everything in the working folder to the Administrators group, so the next run passes the
+    # owner check whichever admin account or SYSTEM runs it
+    try {
+        foreach ($entry in @($Path) + @(Get-TreeEntrySafely $Path)) {
+            if (Test-IsReparsePoint $entry) { continue }
+            $fsItem = Get-Item -LiteralPath $entry -Force
+            $sec = $fsItem.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+            if (-not $sec.GetOwner([Security.Principal.SecurityIdentifier]).Equals($AdminsSid)) {
+                $sec.SetOwner($AdminsSid)
+                $fsItem.SetAccessControl($sec)
+            }
+        }
+    } catch {
+        Write-Host ('[WARN] Could not give {0} to the Administrators group: {1}' -f $Path, $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+function Complete-Run([int]$Code) {
+    try { Stop-Transcript | Out-Null } catch { }
+    Set-WorkDirOwnership $WorkDir
+    exit $Code
+}
+
+try {
+    Initialize-SecureWorkDir $WorkDir
+} catch {
+    Write-Host "[FAIL] $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
+
 $logFile = Join-Path $WorkDir ("uninstall-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 Start-Transcript -Path $logFile -Append | Out-Null
 
@@ -89,7 +208,7 @@ function Set-OwnerTrustedInstaller($dir) {
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host 'Run this script from an elevated (Administrator) PowerShell.' -ForegroundColor Red
-    Stop-Transcript | Out-Null; exit 1
+    Complete-Run 1
 }
 
 $stateFile = Join-Path $WorkDir 'rollback-state.json'
@@ -108,7 +227,21 @@ Get-Process winget, WindowsPackageManagerServer -ErrorAction SilentlyContinue | 
 }
 
 # ------------------------------------------------------------------ 0. folder permissions
-if ($state -and $state.AclBackupFile -and (Test-Path $state.AclBackupFile) -and (Test-Path $state.AclBackupParent)) {
+# The backup must be in the working folder and may only be restored onto C:\Program Files\WindowsApps
+$aclBackupOk = $false
+if ($state -and $state.AclBackupFile -and $state.AclBackupParent) {
+    $workFull    = [IO.Path]::GetFullPath($WorkDir).TrimEnd('\') + '\'
+    $appsFull    = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'WindowsApps')).TrimEnd('\')
+    $backupFull  = [IO.Path]::GetFullPath([string]$state.AclBackupFile)
+    $parentFull  = [IO.Path]::GetFullPath([string]$state.AclBackupParent).TrimEnd('\')
+    if (-not $backupFull.StartsWith($workFull, [StringComparison]::OrdinalIgnoreCase) -or $parentFull -ine $appsFull) {
+        Write-Warn2 "Permission backup paths in the state file are outside the expected folders; not restoring. Backup: $backupFull  Target: $parentFull"
+        $errors++
+    } elseif ((Test-Path -LiteralPath $backupFull) -and (Test-Path -LiteralPath $parentFull)) {
+        $aclBackupOk = $true
+    }
+}
+if ($aclBackupOk) {
     Write-Step 'Restoring original WindowsApps folder permissions'
     if ($PSCmdlet.ShouldProcess($state.AclBackupParent, 'icacls /restore')) {
         # Take ownership to rewrite the ACL, then give it back to TrustedInstaller
@@ -182,6 +315,10 @@ if (-not ($state -and $state.VCRedistInstalledByUs)) {
 } else {
     $vcExe = Join-Path $WorkDir 'downloads\vc_redist.x64.exe'
     if (-not (Test-Path $vcExe)) { Write-Warn2 "Installer not found at $vcExe; remove 'Microsoft Visual C++ 2015-2022 Redistributable (x64)' from Programs and Features."; $errors++ }
+    elseif ((Get-AuthenticodeSignature -LiteralPath $vcExe).Status -ne 'Valid' -or
+            (Get-AuthenticodeSignature -LiteralPath $vcExe).SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        Write-Warn2 "$vcExe is not validly signed by Microsoft; not running it."; $errors++
+    }
     elseif ($PSCmdlet.ShouldProcess('VC++ 2015-2022 x64', 'Uninstall')) {
         $p = Start-Process $vcExe -ArgumentList '/uninstall','/quiet','/norestart' -Wait -PassThru
         if ($p.ExitCode -in 0,3010) { Write-Ok "Uninstalled (exit $($p.ExitCode))" } else { Write-Warn2 "Uninstall exit code $($p.ExitCode)"; $errors++ }
@@ -198,7 +335,6 @@ if (-not $WhatIfPreference -and $errors -eq 0 -and $state) {
     Rename-Item $stateFile "rollback-state.used-$(Get-Date -Format 'yyyyMMdd-HHmmss').json"
 }
 Write-Host "`nLog: $logFile"
-Stop-Transcript | Out-Null
-if ($errors) { Write-Host "$errors step(s) had problems; see log." -ForegroundColor Yellow; exit 1 }
+if ($errors) { Write-Host "$errors step(s) had problems; see log." -ForegroundColor Yellow; Complete-Run 1 }
 Write-Host 'Rollback complete.' -ForegroundColor Green
-exit 0
+Complete-Run 0
