@@ -1,0 +1,30 @@
+Refresh AD Group Membership Without Logoff
+
+Group membership is written into the Kerberos ticket at logon. Purge the ticket so the next request picks up the change.
+
+1. Replicate the change to all DCs (elevated cmd, on the DC where the change was made)
+repadmin /syncall /AdeP
+
+Confirm membership:
+net user username /domain
+
+2. Refresh a user's ticket (normal cmd, in the user's own session - not elevated, not SYSTEM/RMM)
+klist purge
+gpupdate /force
+
+Existing SMB sessions keep the old token - remap the drive:
+net use \\server\share /delete
+
+3. Refresh a computer's ticket (elevated cmd on that machine; 0x3e7 = SYSTEM session)
+klist -li 0x3e7 purge
+gpupdate /force
+
+Still needs logoff/logon: rights on the local machine granted by the group (e.g. local admin).
+VPN users need line of sight to a DC.
+
+4. Push the change to Entra ID (PowerShell, on the Entra Connect server)
+Start-ADSyncSyncCycle -PolicyType Delta
+Get-ADSyncConnectorRunStatus    # nothing listed = cycle finished
+
+The scheduler runs every 30 minutes by default (Get-ADSyncScheduler).
+Okta-sourced apps: run Import Now on the AD directory in Okta instead.

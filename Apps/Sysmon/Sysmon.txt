@@ -2,21 +2,40 @@ Sysmon64 - u force
 
 $ErrorActionPreference = "Stop"
 
-$zipUrl    = "https://download.sysinternals.com/files/Sysmon.zip"
-$tempRoot  = Join-Path $env:TEMP "SysmonUpdate"
+$zipUrl = "https://download.sysinternals.com/files/Sysmon.zip"
+
+# Work in a new, randomly named folder that only SYSTEM and Administrators can access, so a
+# standard user cannot plant or swap Sysmon64.exe before it runs (C:\Windows\Temp is writable
+# by standard users when this runs as SYSTEM)
+$security = New-Object System.Security.AccessControl.DirectorySecurity
+$security.SetAccessRuleProtection($true, $false)
+foreach ($sidValue in 'S-1-5-18', 'S-1-5-32-544') {
+    $sid = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+    $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+}
+$tempRoot = Join-Path $env:ProgramData ("SysmonUpdate-" + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($tempRoot, $security)
+
 $zipPath   = Join-Path $tempRoot "Sysmon.zip"
 $extractTo = Join-Path $tempRoot "Extracted"
 
-New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
-New-Item -ItemType Directory -Path $extractTo -Force | Out-Null
+try {
+    Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+    Expand-Archive -Path $zipPath -DestinationPath $extractTo -Force
 
-Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-Expand-Archive -Path $zipPath -DestinationPath $extractTo -Force
+    $sysmonExe = Join-Path $extractTo "Sysmon64.exe"
+    if (-not (Test-Path $sysmonExe)) {
+        throw "Sysmon64.exe not found: $sysmonExe"
+    }
 
-$sysmonExe = Join-Path $extractTo "Sysmon64.exe"
+    # Only run Sysmon64.exe if it is validly signed by Microsoft
+    $sig = Get-AuthenticodeSignature -LiteralPath $sysmonExe
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw "Sysmon64.exe signature check failed: $($sig.Status) $($sig.SignerCertificate.Subject)"
+    }
 
-if (-not (Test-Path $sysmonExe)) {
-    throw "Sysmon64.exe not found: $sysmonExe"
+    & $sysmonExe -accepteula -i
 }
-
-& $sysmonExe -accepteula -i
+finally {
+    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
